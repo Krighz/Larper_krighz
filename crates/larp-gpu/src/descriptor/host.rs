@@ -1670,8 +1670,10 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    /// Batched version of [`HostHeap::mirror_by`] for [`By::Drain`], fast-skipping unchanged slots lock-free.
+    /// Batched version of [`HostHeap::mirror_by`] for [`By::Drain`], fast-skipping unchanged slots
+    /// lock-free and grouping remaining work by stripe so each stripe mutex is locked once.
     pub(crate) fn mirror_now_batch(&self, items: &[(u32, u64)]) {
+        let mut todo: Vec<(usize, u32, u64, u32, u32, u32)> = Vec::new();
         for &(index, handle) in items {
             if index >= self.count {
                 static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1691,7 +1693,23 @@ impl HostHeap {
                 crate::texevents::record_as_made(handle);
                 continue;
             }
-            let _ = self.make_from(index, handle, By::Drain, false);
+            todo.push((self.stripes.at(index), index, handle, tag, i, generation));
+        }
+        if todo.is_empty() {
+            return;
+        }
+        if todo.len() > 1 {
+            todo.sort_unstable_by_key(|t| t.0);
+        }
+        let mut k = 0;
+        while k < todo.len() {
+            let stripe_idx = todo[k].0;
+            let _guard = self.made_locks[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            while k < todo.len() && todo[k].0 == stripe_idx {
+                let (_, index, handle, tag, i, generation) = todo[k];
+                let _ = self.make_from_locked(index, handle, tag, i, generation, By::Drain, false);
+                k += 1;
+            }
         }
     }
 
@@ -1740,8 +1758,23 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
-        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
+        self.make_from_locked(index, handle, tag, i, generation, by, again)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_from_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        tag: u32,
+        i: u32,
+        generation: u32,
+        by: By,
+        again: bool,
+    ) -> Option<View> {
+        let for_draw = by == By::Draw;
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
