@@ -68,6 +68,16 @@ pub(crate) fn record_copy_sub(bucket: usize, ns: u64) {
     }
 }
 
+const SMALL_SUB_BUCKETS: usize = 4;
+static SMALL_SUB_NS: [AtomicU64; SMALL_SUB_BUCKETS] = [const { AtomicU64::new(0) }; SMALL_SUB_BUCKETS];
+
+#[inline]
+pub(crate) fn record_small_sub(bucket: usize, ns: u64) {
+    if enabled() && bucket < SMALL_SUB_BUCKETS {
+        SMALL_SUB_NS[bucket].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
 #[inline]
 pub(crate) fn record_submit_phase(bucket: usize, ns: u64) {
     if bucket < SUBMIT_BUCKETS {
@@ -197,6 +207,18 @@ pub(crate) fn report(frames: f64, frame_ms: f64, submit_ms: f64, gpu_wait_ms: f6
             copy_sub[0],
             copy_sub[1],
             copy_sub[2]
+        );
+    }
+    let small_sub: [f64; SMALL_SUB_BUCKETS] =
+        std::array::from_fn(|i| SMALL_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let small_total: f64 = small_sub.iter().sum();
+    if small_total > 0.0 {
+        tracing::info!(
+            "small_send sub-profile ({small_total:.2} ms/frame): owned_sends {:.2}, heapfeed_drain {:.2}, copy_send_refs {:.2}, small_list {:.2}",
+            small_sub[0],
+            small_sub[1],
+            small_sub[2],
+            small_sub[3]
         );
     }
     let rt_sub: [f64; RT_SUB_BUCKETS] = std::array::from_fn(|i| RT_SUB_NS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
