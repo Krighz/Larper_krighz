@@ -2128,7 +2128,7 @@ struct RtBatch {
     entries: Vec<(usize, u64, u64)>,
     next: std::sync::atomic::AtomicUsize,
     results: Mutex<Vec<(usize, Option<(Job, Vec<(Arc<crate::shadow::Shadow>, u64, u64)>)>)>>,
-    remaining: std::sync::atomic::AtomicUsize,
+    active_workers: std::sync::atomic::AtomicUsize,
     done_mu: Mutex<bool>,
     done_cv: std::sync::Condvar,
 }
@@ -2157,6 +2157,7 @@ impl RtPool {
                                 loop {
                                     if let Some(b) = q.front() {
                                         if b.next.load(Ordering::Relaxed) < b.entries.len() {
+                                            b.active_workers.fetch_add(1, Ordering::AcqRel);
                                             break b.clone();
                                         }
                                         q.pop_front();
@@ -2166,7 +2167,7 @@ impl RtPool {
                                 }
                             };
                             RtPool::work(&batch);
-                            if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            if batch.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
                                 let mut done = batch.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                                 *done = true;
                                 batch.done_cv.notify_all();
@@ -2211,7 +2212,7 @@ impl RtPool {
             entries: entries.to_vec(),
             next: std::sync::atomic::AtomicUsize::new(0),
             results: Mutex::new(Vec::with_capacity(cap)),
-            remaining: std::sync::atomic::AtomicUsize::new(4),
+            active_workers: std::sync::atomic::AtomicUsize::new(1),
             done_mu: Mutex::new(false),
             done_cv: std::sync::Condvar::new(),
         });
@@ -2221,7 +2222,7 @@ impl RtPool {
             self.wake.notify_all();
         }
         Self::work(&batch);
-        if batch.remaining.fetch_sub(1, Ordering::AcqRel) > 1 {
+        if batch.active_workers.fetch_sub(1, Ordering::AcqRel) > 1 {
             let mut done = batch.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             while !*done {
                 done = batch.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
