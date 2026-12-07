@@ -218,6 +218,34 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Batched version of [`remake`] grouping handles by `HostHeap` so
+/// `HostHeap::made_locks` stripes are locked once per stripe.
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    if handles.len() <= 1 {
+        for &h in handles {
+            remake(h, by);
+        }
+        return;
+    }
+    let mut by_heap: Vec<(&host::HostHeap, Vec<(u32, u64)>)> = Vec::new();
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if let Some((_, list)) = by_heap.iter_mut().find(|(h, _)| std::ptr::eq(*h, host)) {
+            list.push((index, handle));
+        } else {
+            by_heap.push((host, vec![(index, handle)]));
+        }
+    }
+    for (host, items) in by_heap {
+        host.remake_batch(&items, by);
+    }
+}
+
 /// Batched version of [`mirror_now`] grouping handles by `HostHeap` so
 /// `HostHeap::made` is locked once per heap.
 pub(crate) fn mirror_now_batch(handles: &[u64]) {

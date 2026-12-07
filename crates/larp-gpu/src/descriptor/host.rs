@@ -1713,6 +1713,32 @@ impl HostHeap {
         }
     }
 
+    /// Batched version of [`HostHeap::mirror_by`] with `again = true`, grouping
+    /// slots by stripe so each stripe mutex is locked once.
+    pub(crate) fn remake_batch(&self, items: &[(u32, u64)], by: By) {
+        let mut todo: Vec<(usize, u32, u64)> = Vec::with_capacity(items.len());
+        for &(index, handle) in items {
+            if index >= self.count {
+                continue;
+            }
+            todo.push((self.stripes.at(index), index, handle));
+        }
+        if todo.len() > 1 {
+            todo.sort_unstable_by_key(|t| t.0);
+        }
+        let mut k = 0;
+        while k < todo.len() {
+            let stripe_idx = todo[k].0;
+            let _guard = self.made_locks[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            while k < todo.len() && todo[k].0 == stripe_idx {
+                let (_, index, handle) = todo[k];
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                let _ = self.make_from_locked(index, handle, tag, i, generation, by, true);
+                k += 1;
+            }
+        }
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;

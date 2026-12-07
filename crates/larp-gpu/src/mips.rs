@@ -1699,12 +1699,20 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_with(None);
+    }
+
+    fn trim_collecting(&mut self, evicted: &mut Vec<Stored>) {
+        self.trim_with(Some(evicted));
+    }
+
+    fn trim_with(&mut self, mut evicted: Option<&mut Vec<Stored>>) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted.as_deref_mut());
             return;
         }
         self.looked = Some(frame);
@@ -1713,11 +1721,11 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted.as_deref_mut());
             return;
         };
         self.limit = kept_limit(f.target(), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, evicted.as_deref_mut());
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1726,14 +1734,14 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, evicted.as_deref_mut()) else { break };
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, mut evicted: Option<&mut Vec<Stored>>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, evicted.as_deref_mut()).is_none() {
                 break;
             }
         }
@@ -1741,7 +1749,7 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, evicted: Option<&mut Vec<Stored>>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1750,7 +1758,11 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        let bytes = s.bytes;
+        if let Some(out) = evicted {
+            out.push(s);
+        }
+        Some(bytes)
     }
 }
 
@@ -1821,7 +1833,9 @@ pub(crate) fn submission() {
     {
         return;
     }
-    with_mips(|m| m.store.trim());
+    let mut evicted = Vec::new();
+    with_mips(|m| m.store.trim_collecting(&mut evicted));
+    drop(evicted);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

@@ -3965,8 +3965,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     let t_post = prof.then(std::time::Instant::now);
+    // Scope post-build UAV barrier to written AS/post buffers when <= 8 unique resources.
+    let mut post_uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(9);
+    let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(9);
+    let mut fallback_global = false;
+    for (_, k, _) in &descs {
+        if let Some(block) = jobs[*k].block.as_ref() {
+            let raw = block.as_raw();
+            if !seen_uav.contains(&raw) {
+                if seen_uav.len() >= 8 {
+                    fallback_global = true;
+                    break;
+                }
+                seen_uav.push(raw);
+                post_uavs.push(uav_barrier_for(block));
+            }
+        }
+    }
+    if !fallback_global && let Some(p) = &post {
+        let raw = p.resource.as_raw();
+        if !seen_uav.contains(&raw) {
+            if seen_uav.len() >= 8 {
+                fallback_global = true;
+            } else {
+                post_uavs.push(uav_barrier_for(&p.resource));
+            }
+        }
+    }
     // SAFETY: an open list; the list holds structures and scratch; barrier after all builds.
-    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+    unsafe {
+        if fallback_global {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        } else if !post_uavs.is_empty() {
+            l4.ResourceBarrier(&post_uavs);
+        }
+    };
     if !written.is_empty() {
         let restore: Vec<_> = written
             .iter()

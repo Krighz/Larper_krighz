@@ -427,6 +427,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    resolved_pipeline: Option<&'static HostPipeline>,
+    resolved_skipped: bool,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2171,6 +2173,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            resolved_pipeline,
+            resolved_skipped,
             host_roots,
             sent: _,
             host_heaps,
@@ -2232,6 +2236,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *resolved_pipeline = None;
+        *resolved_skipped = false;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2320,8 +2326,28 @@ impl State {
         };
     }
 
+    #[inline]
+    fn resolve_pipeline(&mut self) -> Option<&'static HostPipeline> {
+        if self.resolved_skipped {
+            return None;
+        }
+        if let Some(p) = self.resolved_pipeline {
+            return Some(p);
+        }
+        let addr = self.pipeline as This;
+        if crate::pipeline::is_skipped(addr) {
+            self.resolved_skipped = true;
+            return None;
+        }
+        let p = crate::pipeline::host_pipeline(addr)?;
+        self.resolved_pipeline = Some(p);
+        Some(p)
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        self.resolved_pipeline = None;
+        self.resolved_skipped = false;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -2880,10 +2906,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            return None;
-        }
-        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let p = self.resolve_pipeline()?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return None;
@@ -3815,23 +3838,27 @@ impl State {
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
+        let mut to_refresh: Vec<(usize, u64, u64)> = Vec::with_capacity(spans.len());
+        {
+            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+            let whole = whole.get_or_insert_with(Default::default);
+            for (idx, (shadow, from, to)) in spans.iter().enumerate() {
+                if shadow.unwatched() {
+                    let key = shadow.id() as usize;
+                    // At most one whole refresh of it a frame.
+                    const EVERY: u64 = 1;
+                    match whole.get(&key) {
+                        Some(&last) if frame < last + EVERY => continue,
+                        _ => {
+                            whole.insert(key, frame);
+                        }
                     }
                 }
+                to_refresh.push((idx, *from, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        for (idx, from, len) in to_refresh {
+            spans[idx].0.refresh(list, from, len, Ask::sized(Who::HeapViews, len));
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
