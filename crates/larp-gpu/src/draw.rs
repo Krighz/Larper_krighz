@@ -1596,6 +1596,22 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
+fn count_drawn() {
+    thread_local! {
+        static LOCAL_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL_DRAWN.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            c.set(0);
+            DRAWN.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -1849,6 +1865,22 @@ fn dropped(pipeline: usize) {
 
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn count_dispatched() {
+    thread_local! {
+        static LOCAL_DISPATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL_DISPATCHED.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            c.set(0);
+            DISPATCHED.fetch_add(n, Ordering::Relaxed);
+        } else {
+            c.set(n);
+        }
+    });
+}
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -2842,21 +2874,19 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<&'static HostPipeline> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2864,10 +2894,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -2877,7 +2907,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Some(p)
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -4051,7 +4081,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        count_dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4849,7 +4879,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, false, true).is_some()
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -4870,7 +4900,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    count_drawn();
                     true
                 }
                 Err(_) => false,
@@ -6211,7 +6241,7 @@ impl State {
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let ran = ready.is_some() && (!rects || self.rectangles(list, vertices, first));
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -6255,7 +6285,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6509,7 +6539,7 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, true).is_some();
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -6543,7 +6573,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         self.queried(list, ran);
         if !ran {
@@ -6710,8 +6740,8 @@ impl State {
             (bounded, at)
         };
         let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
+            MESH => self.prepare_for(list, false, true).is_some(),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -6775,9 +6805,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            count_dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_drawn();
         }
         true
     }

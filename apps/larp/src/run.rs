@@ -352,6 +352,10 @@ mod pipeline_residency_tests {
 /// memory functions are detoured; else no import is touched (a detour placed runs the function
 /// as it was), and nothing builds the title's structures.
 fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+    if std::env::var_os("LARP_NO_RT").is_some_and(|v| !v.is_empty() && v != "0") {
+        tracing::info!("hook: ray-tracing structure builder disabled (LARP_NO_RT)");
+        return Ok(());
+    }
     use larp_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";

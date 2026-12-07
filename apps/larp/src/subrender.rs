@@ -620,9 +620,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` (or `LARP_SUBRENDER_THREADS`) asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+    let env = std::env::var("LARP_SUBRENDER_WORKERS").or_else(|_| std::env::var("LARP_SUBRENDER_THREADS"));
+    let Ok(text) = env else {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
