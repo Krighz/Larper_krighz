@@ -2146,7 +2146,9 @@ impl RtPool {
                 queue: Mutex::new(std::collections::VecDeque::new()),
                 wake: std::sync::Condvar::new(),
             };
-            for id in 0..3 {
+            let workers = std::thread::available_parallelism()
+                .map_or(3, |n| n.get().saturating_sub(2).clamp(3, 7));
+            for id in 0..workers {
                 let _ = std::thread::Builder::new()
                     .name(format!("larp-rt-worker-{id}"))
                     .spawn(|| {
@@ -2319,6 +2321,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             })
             .collect()
     };
+    let mut sorted_scratches = scratches.clone();
+    sorted_scratches.sort_unstable();
+    sorted_scratches.dedup();
     for (((i, entry), standing), hit) in built_jobs.into_iter().zip(standings).zip(block_hits) {
         let Some((mut job, job_copies)) = entry else { continue };
         let dest = job.dest;
@@ -2328,7 +2333,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             None => (job.info.ResultDataMaxSizeInBytes, "a build"),
         };
         let Some((block, span)) = placed_from_hit(dest, need, what, hit) else { continue };
-        let Some(scratch) = title_scratch_cached(dest, scratches[i], &scratches, &mut scratch_cache, &mut copies) else {
+        let Some(scratch) = title_scratch_cached(dest, scratches[i], &sorted_scratches, &mut scratch_cache, &mut copies) else {
             continue;
         };
         copies.extend(job_copies);
@@ -2390,7 +2395,8 @@ fn title_scratch_cached(
         c
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let idx = all.partition_point(|&s| s <= at);
+    let range = all.get(idx).map_or(left, |&next| (next - at).min(left));
     let gpu = copy.gpu(at);
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
@@ -2798,7 +2804,7 @@ fn tlas_prebuild_info(
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
     let mut cache = TLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let map = cache.get_or_insert_with(crate::host::FastMap::default);
-    if map.len() >= 4096 {
+    if map.len() >= 65536 {
         map.clear();
     }
     map.insert(key, info);
@@ -2860,7 +2866,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
         let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(crate::host::FastMap::default);
-        if map.len() >= 4096 {
+        if map.len() >= 65536 {
             map.clear();
         }
         map.insert(key, job.info);
@@ -3355,7 +3361,7 @@ fn record(
 }
 
 const TRANSIENT_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_IDLE_TRANSIENT_CHUNKS: usize = 4; // 64 MiB idle cap per pool
+const MAX_IDLE_TRANSIENT_CHUNKS: usize = 16; // 256 MiB idle cap per pool
 
 struct TransientChunk {
     resource: ID3D12Resource,

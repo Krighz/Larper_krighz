@@ -2684,7 +2684,7 @@ fn swisstable_contains_key(table: usize, cap: u32, key: u32) -> bool {
                 if slot_key == key {
                     return true;
                 }
-            } else if (ctrl & 0x80) != 0 {
+            } else if ctrl == 0x80 {
                 has_empty = true;
             }
         }
