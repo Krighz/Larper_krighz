@@ -3063,19 +3063,25 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// skipping any sub-ranges owned by `Owner::Taken` buffers.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.card_changed(from - start, to - start);
-        to - from
+        let mut total = 0usize;
+        for (lo, hi) in crate::regions::non_taken_ranges(from, to) {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(lo, hi);
+            // SAFETY: inside the mapping (`lo` and `hi` are within `[start, end)`).
+            let at = unsafe { self.data.add(lo - start) };
+            crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+            self.card_changed(lo - start, hi - start);
+            total += hi - lo;
+        }
+        total
     }
 
     /// At submission, the ranges of title memory a submission's lists read

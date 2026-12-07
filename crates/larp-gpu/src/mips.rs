@@ -534,14 +534,24 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend(ops);
+    if !q.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_OPS.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::mem::take(&mut *q)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1533,6 +1543,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1628,6 +1641,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1649,6 +1663,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1672,6 +1687,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1743,11 +1759,14 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `LARP_KEPT_MIPS_MB=<n>` (or `LARP_MIPS_CAP_MB=<n>`): an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        let val = std::env::var("LARP_KEPT_MIPS_MB")
+            .or_else(|_| std::env::var("LARP_MIPS_CAP_MB"))
+            .ok();
+        let cap = parse_kept_cap(val.as_deref());
         if let Some(bytes) = cap {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
@@ -1793,7 +1812,15 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn submission() {
+    let cap = kept_cap().unwrap_or(1024 << 20);
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire)
+        && (cap == 0 || KEPT_BYTES.load(std::sync::atomic::Ordering::Relaxed) <= cap)
+    {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 

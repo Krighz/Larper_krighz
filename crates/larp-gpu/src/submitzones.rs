@@ -44,8 +44,6 @@ pub(crate) enum Place {
     TexTake,
     TexDrain,
     TexMirrors,
-    #[allow(dead_code)]
-    TextureSend,
     SmallSend,
     HeapFeed,
     SparseSend,
@@ -159,7 +157,6 @@ fn of(place: Place) -> Zone {
         Place::TexTake => at!("submit: texevents::take"),
         Place::TexDrain => at!("submit: texture_drain"),
         Place::TexMirrors => at!("submit: texture_mirrors"),
-        Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
         Place::HeapFeed => at!("submit: heapfeed::send"),
         Place::SparseSend => at!("submit: sparse::send"),

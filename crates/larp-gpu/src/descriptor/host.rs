@@ -131,7 +131,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<std::collections::HashSet<u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1221,6 +1221,15 @@ impl HostHeap {
         true
     }
 
+    /// Batched version of [`HostHeap::unmake_shown`] across slots on this heap.
+    pub(crate) fn unmake_shown_batch(&self, items: &[(u32, u64, &ID3D12Resource)], out: &mut Vec<u64>) {
+        for &(index, handle, texture) in items {
+            if self.unmake_shown(index, handle, texture) {
+                out.push(handle);
+            }
+        }
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -1661,6 +1670,31 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    /// Batched version of [`HostHeap::mirror_by`] for [`By::Drain`], fast-skipping unchanged slots lock-free.
+    pub(crate) fn mirror_now_batch(&self, items: &[(u32, u64)]) {
+        for &(index, handle) in items {
+            if index >= self.count {
+                static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                    tracing::warn!(
+                        index,
+                        count = self.count,
+                        for_draw = false,
+                        "host view heap: a title slot past its end, not made"
+                    );
+                }
+                continue;
+            }
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                crate::texevents::record_as_made(handle);
+                continue;
+            }
+            let _ = self.make_from(index, handle, By::Drain, false);
+        }
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2304,6 +2338,8 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
+        && !(crate::regions::touches_taken(base as usize, width.max(1) as usize)
+            && !crate::regions::touches_taken(address as usize, len as usize))
         && let Some(shadow) = crate::shadow::found(base, width)
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
