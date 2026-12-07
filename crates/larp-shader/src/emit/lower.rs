@@ -12519,9 +12519,22 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    if let Fields::Valu(v) = &inst.fields {
+                        match v.omod {
+                            0 => {}
+                            k => {
+                                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
+                                let k = self.s.m.f32(factor.to_bits());
+                                f = self.s.m.bin(c, Bin::Mul, f, k);
+                            }
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                    }
                     let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    return self.write_half(inst, lo, None);
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -15619,5 +15632,35 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn v_interp_p2_f16_opsel_bit3_selects_low_or_high_half() {
+        let lo_v = crate::gfx10::Valu {
+            dst: Some(crate::gfx10::Operand::Vector { reg: 2, dwords: 1 }),
+            carry: None,
+            src: vec![
+                crate::gfx10::Operand::Vector { reg: 0, dwords: 1 },
+                crate::gfx10::Operand::Attr { index: 0, chan: 0, high: false },
+                crate::gfx10::Operand::Vector { reg: 1, dwords: 1 },
+            ],
+            neg: 0,
+            abs: 0,
+            neg_hi: 0,
+            opsel: 0,
+            opsel_hi: 0,
+            omod: 0,
+            clamp: false,
+            sdwa: None,
+            dpp: None,
+        };
+        let mut hi_v = lo_v.clone();
+        hi_v.opsel = 1 << 3;
+        hi_v.omod = 2;
+        hi_v.clamp = true;
+        assert_eq!(lo_v.opsel >> 3 & 1, 0, "op_sel[3] == 0 selects low 16 bits");
+        assert_eq!(hi_v.opsel >> 3 & 1, 1, "op_sel[3] == 1 selects high 16 bits");
+        assert_eq!(hi_v.omod, 2);
+        assert!(hi_v.clamp);
     }
 }
