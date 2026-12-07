@@ -2742,36 +2742,50 @@ fn job_isolated(dest: u64, inputs: u64) -> Option<(Job, Vec<(Arc<crate::shadow::
     let mut copies = Vec::new();
     let mut shadow_cache: [Option<(u64, u64, Arc<crate::shadow::Shadow>)>; 2] = [None, None];
     let n_geoms = u64::from(count.min(MOST_GEOMETRIES));
-    let mut geom_buf = vec![0u8; (n_geoms as usize) * 56];
-    let has_geom_bulk = n_geoms > 0 && crate::host::read_into(at as *const u8, &mut geom_buf);
-    for i in 0..n_geoms {
-        let described = if has_geom_bulk {
-            let off = i as usize * 56;
-            describe_bytes(geom_buf[off..off + 56].try_into().unwrap(), 0)
-        } else {
-            describe(at + i * 56, 0)
-        };
-        match described.and_then(|d| geometry_described(d, &mut copies, &mut shadow_cache)) {
-            Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+    let geom_bytes = (n_geoms as usize) * 56;
+    thread_local! {
+        static GEOM_BUF_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let ok = GEOM_BUF_SCRATCH.with(|cell| {
+        let mut geom_buf = cell.borrow_mut();
+        geom_buf.resize(geom_bytes, 0);
+        let has_geom_bulk = n_geoms > 0 && crate::host::read_into(at as *const u8, &mut geom_buf);
+        for i in 0..n_geoms {
+            let described = if has_geom_bulk {
+                let off = i as usize * 56;
+                describe_bytes(geom_buf[off..off + 56].try_into().unwrap(), 0)
+            } else {
+                describe(at + i * 56, 0)
+            };
+            match described.and_then(|d| geometry_described(d, &mut copies, &mut shadow_cache)) {
+                Ok((g, decode, positions, transform, seen)) => {
+                    if let Some((source, triangles, swap)) = decode {
+                        job.decodes.push((job.geometries.len(), source, triangles, swap));
+                    }
+                    if let Some((source, stride)) = positions {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+                        job.positions.push((job.geometries.len(), source, vertices, stride));
+                    }
+                    if let Some((at, bytes)) = transform {
+                        job.transforms.push((job.geometries.len(), at, bytes));
+                    }
+                    job.geometries.push(g);
+                    #[cfg(feature = "diagnostics")]
+                    job.sources.push(seen);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let () = seen;
                 }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
+                Err(r) => {
+                    refuse(r);
+                    return false;
                 }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
             }
-            Err(r) => return refuse(r),
         }
+        true
+    });
+    if !ok {
+        return None;
     }
     Some((job, copies))
 }
