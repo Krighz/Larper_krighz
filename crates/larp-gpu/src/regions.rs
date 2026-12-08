@@ -908,7 +908,7 @@ pub(crate) fn non_taken_ranges(from: usize, to: usize) -> Vec<(usize, usize)> {
     let owned = owned_map();
     let mut out = Vec::new();
     let mut cur = from;
-    for (s, e, owner) in meeting(&owned, from, to) {
+    for (s, e, owner) in meeting(&owned.map, from, to) {
         if owner != Owner::Taken {
             continue;
         }
